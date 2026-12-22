@@ -4236,8 +4236,11 @@ static inline bool sn_verilog_is_simple_identifier(const char* text)
     return !sn_verilog_is_keyword(text);
 }
 
-// Escaped Verilog identifiers terminate at whitespace. SN names containing whitespace or a backslash cannot be emitted
-// losslessly and are rejected as construction errors; all other non-simple names and language keywords are escaped.
+// Escaped Verilog identifiers terminate at whitespace and cannot contain a backslash, so a name that has whitespace,
+// a backslash or a non-ASCII byte cannot be written as is. Such a name is written as an escaped identifier in which
+// every byte outside the printable ASCII range, every backslash and every '~' is spelled "~HH" (two hex digits).
+// The spelling is injective, so two distinct names never collide, it is the same wherever the name is written, and
+// the internal name is not modified. Other non-simple names and language keywords are escaped unchanged.
 static inline void sn_write_verilog_identifier(FILE* out, const char* text)
 {
     assert(out && text && text[0]);
@@ -4246,10 +4249,14 @@ static inline void sn_write_verilog_identifier(FILE* out, const char* text)
         fputs(text, out);
         return;
     }
-    for (size_t i = 0; text[i]; i++)
-        assert((unsigned char)text[i] > 32 && (unsigned char)text[i] < 127 && text[i] != '\\');
     fputc('\\', out);
-    fputs(text, out);
+    for (const unsigned char* p = (const unsigned char*)text; *p; p++)
+    {
+        if (*p <= 32 || *p >= 127 || *p == '\\' || *p == '~')
+            fprintf(out, "~%02X", *p);
+        else
+            fputc(*p, out);
+    }
     fputc(' ', out);
 }
 

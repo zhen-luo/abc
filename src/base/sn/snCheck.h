@@ -83,16 +83,9 @@ static inline bool sn_check_const_type(sn_obj_type_t type)
 
 static inline bool sn_check_name_is_emittable(const char* name)
 {
-    size_t i;
-    if (!name || !name[0])
-        return false;
-    for (i = 0; name[i]; i++)
-    {
-        unsigned char c = (unsigned char)name[i];
-        if (c <= 32 || c >= 127 || c == '\\')
-            return false;
-    }
-    return true;
+    // The name manager also holds file names and attribute values. The Verilog writer spells names that are not
+    // valid identifiers without changing them, so only an empty name is rejected here.
+    return name && name[0];
 }
 
 static inline int sn_check_fixed_fanin_count(sn_obj_type_t type)
@@ -1484,7 +1477,7 @@ static inline bool sn_design_check_output(const sn_design_t* design, FILE* out, 
         SN_CHECK(&ctx, NULL, SN_INVALID_ID, name != NULL, "name %zu has a null string", i);
         if (name)
             SN_CHECK(&ctx, NULL, SN_INVALID_ID, sn_check_name_is_emittable(name),
-                     "name %zu (\"%s\") cannot be emitted losslessly as a Verilog identifier", i, name);
+                     "name %zu is empty", i);
     }
     uint8_t* name_seen = design->names.names.size ? (uint8_t*)calloc(design->names.names.size, 1) : NULL;
     SN_CHECK(&ctx, NULL, SN_INVALID_ID, design->names.names.size == 0 || name_seen != NULL,

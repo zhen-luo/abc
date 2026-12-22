@@ -5631,6 +5631,233 @@ struct ModuleImporter
         return decrements ? std::optional<uint32_t>(uint32_t(*initial) + 1) : std::nullopt;
     }
 
+    // `i < N && <dynamic>` ends no later than the constant conjunct does, which bounds the iteration count.
+    // Folds a cone of constants and simple operators (up to 64 bits) to its value, so loop bounds that depend on
+    // procedural locals with known values can be resolved during unrolling.
+    std::optional<uint64_t> fold_small_constant(sn_obj_id_t object, uint32_t depth = 0) const
+    {
+        if (object == SN_INVALID_ID || depth > 64)
+            return std::nullopt;
+        uint32_t bits = sn_obj_width(module, object);
+        if (!bits || bits > 64)
+            return std::nullopt;
+        uint64_t mask = bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+        auto extend = [&](sn_obj_id_t operand, uint64_t value) -> int64_t {
+            uint32_t operand_bits = sn_obj_width(module, operand);
+            if (sn_obj_is_signed(module, operand) && operand_bits < 64 && (value >> (operand_bits - 1)) & 1)
+                value |= ~uint64_t(0) << operand_bits;
+            return int64_t(value);
+        };
+        sn_obj_type_t type = sn_obj_type(module, object);
+        if (type == SN_CONST0)
+            return 0;
+        if (type == SN_CONST1)
+            return 1;
+        if (type == SN_CONST)
+        {
+            uint64_t value = sn_const_word(module, object, 0);
+            if (bits > 32)
+                value |= uint64_t(sn_const_word(module, object, 1)) << 32;
+            return value & mask;
+        }
+        uint32_t count = sn_obj_fanin_count(module, object);
+        std::vector<sn_obj_id_t> operands;
+        std::vector<uint64_t> values;
+        for (uint32_t i = 0; i < count; i++)
+        {
+            sn_obj_id_t operand = sn_obj_fanin(module, object, i);
+            if (type == SN_MUX && i > 0)
+            {
+                // Only the selected branch needs to be constant.
+                auto select = fold_small_constant(operands[0], depth + 1);
+                if (!select)
+                    return std::nullopt;
+                sn_obj_id_t chosen = sn_obj_fanin(module, object, *select ? 1 : count - 1);
+                auto value = fold_small_constant(chosen, depth + 1);
+                if (!value)
+                    return std::nullopt;
+                return uint64_t(extend(chosen, *value)) & mask;
+            }
+            auto value = fold_small_constant(operand, depth + 1);
+            if (!value)
+                return std::nullopt;
+            operands.push_back(operand);
+            values.push_back(*value);
+        }
+        if (type == SN_MUX)
+            return std::nullopt;
+        auto signed_operand = [&](size_t i) { return extend(operands[i], values[i]); };
+        auto unsigned_cmp = [&]() {
+            return !sn_obj_is_signed(module, operands[0]) || !sn_obj_is_signed(module, operands[1]);
+        };
+        auto compare = [&](auto less) -> uint64_t {
+            return unsigned_cmp() ? less(uint64_t(signed_operand(0)) & (sn_obj_width(module, operands[0]) >= 64
+                                                                              ? ~uint64_t(0)
+                                                                              : (uint64_t(1) << sn_obj_width(module, operands[0])) - 1),
+                                         uint64_t(signed_operand(1)) & (sn_obj_width(module, operands[1]) >= 64
+                                                                              ? ~uint64_t(0)
+                                                                              : (uint64_t(1) << sn_obj_width(module, operands[1])) - 1))
+                                  : less(signed_operand(0), signed_operand(1));
+        };
+        uint64_t result = 0;
+        switch (type)
+        {
+        case SN_CAST:
+        {
+            bool sign_extend = sn_obj_is_signed(module, object) && sn_obj_is_signed(module, operands[0]);
+            result = sign_extend ? uint64_t(signed_operand(0)) : values[0];
+            break;
+        }
+        case SN_BUF:
+            if (count != 1)
+                return std::nullopt;
+            result = values[0];
+            break;
+        case SN_POS:
+            result = uint64_t(signed_operand(0));
+            break;
+        case SN_NEG:
+            result = uint64_t(-signed_operand(0));
+            break;
+        case SN_BIT_NOT:
+            result = ~values[0];
+            break;
+        case SN_LOG_NOT:
+            result = values[0] == 0;
+            break;
+        case SN_ADD:
+        case SN_SUB:
+        case SN_MUL:
+        case SN_BIT_AND:
+        case SN_BIT_OR:
+        case SN_BIT_XOR:
+        case SN_LOG_AND:
+        case SN_LOG_OR:
+        {
+            if (count < 2)
+                return std::nullopt;
+            result = type == SN_LOG_AND || type == SN_LOG_OR ? uint64_t(values[0] != 0) : uint64_t(signed_operand(0));
+            for (uint32_t i = 1; i < count; i++)
+            {
+                uint64_t rhs = type == SN_LOG_AND || type == SN_LOG_OR ? uint64_t(values[i] != 0)
+                                                                        : uint64_t(signed_operand(i));
+                switch (type)
+                {
+                case SN_ADD: result += rhs; break;
+                case SN_SUB: result -= rhs; break;
+                case SN_MUL: result *= rhs; break;
+                case SN_BIT_AND:
+                case SN_LOG_AND: result &= rhs; break;
+                case SN_BIT_OR:
+                case SN_LOG_OR: result |= rhs; break;
+                default: result ^= rhs; break;
+                }
+            }
+            break;
+        }
+        case SN_EQ:
+        case SN_NE:
+            if (count != 2)
+                return std::nullopt;
+            result = compare([](auto a, auto b) { return a == b; });
+            if (type == SN_NE)
+                result = !result;
+            break;
+        case SN_LT:
+            result = count == 2 ? compare([](auto a, auto b) { return a < b; }) : 0;
+            break;
+        case SN_LE:
+            result = count == 2 ? compare([](auto a, auto b) { return a <= b; }) : 0;
+            break;
+        case SN_GT:
+            result = count == 2 ? compare([](auto a, auto b) { return a > b; }) : 0;
+            break;
+        case SN_GE:
+            result = count == 2 ? compare([](auto a, auto b) { return a >= b; }) : 0;
+            break;
+        case SN_DIV:
+        case SN_MOD:
+        {
+            if (count != 2 || !values[1])
+                return std::nullopt;
+            if (sn_obj_is_signed(module, operands[0]) && sn_obj_is_signed(module, operands[1]))
+            {
+                int64_t a = signed_operand(0), b = signed_operand(1);
+                if (b == -1)
+                    result = type == SN_DIV ? uint64_t(-a) : 0;
+                else
+                    result = uint64_t(type == SN_DIV ? a / b : a % b);
+            }
+            else
+                result = type == SN_DIV ? values[0] / values[1] : values[0] % values[1];
+            break;
+        }
+        case SN_SHL:
+            if (count != 2 || values[1] >= 64)
+                return std::nullopt;
+            result = values[0] << values[1];
+            break;
+        case SN_SHR:
+            if (count != 2 || values[1] >= 64)
+                return std::nullopt;
+            result = values[0] >> values[1];
+            break;
+        default:
+            return std::nullopt;
+        }
+        return result & mask;
+    }
+
+    std::optional<uint32_t> conjunct_loop_limit(const ForLoopStatement& loop) const
+    {
+        if (loop.steps.size() != 1 || !loop.stopExpr)
+            return std::nullopt;
+        const ValueSymbol* loop_variable = nullptr;
+        const Expression* initializer = nullptr;
+        if (loop.loopVars.size() == 1)
+        {
+            loop_variable = loop.loopVars[0];
+            initializer = loop_variable->getInitializer();
+        }
+        else if (loop.loopVars.empty() && loop.initializers.size() == 1)
+        {
+            const auto* assignment = loop.initializers[0]->as_if<AssignmentExpression>();
+            const auto* named = assignment ? assignment->left().as_if<NamedValueExpression>() : nullptr;
+            loop_variable = named ? &named->symbol : nullptr;
+            initializer = assignment ? &assignment->right() : nullptr;
+        }
+        auto initial = initializer ? constant_integer(*initializer) : std::nullopt;
+        if (!loop_variable || !initial || *initial < 0)
+            return std::nullopt;
+        auto strip = [](const Expression* expression) {
+            while (const auto* conversion = expression->as_if<ConversionExpression>())
+                expression = &conversion->operand();
+            return expression;
+        };
+        std::optional<uint32_t> limit;
+        auto visit = [&](auto&& self, const Expression* expression) -> void {
+            const auto* binary = strip(expression)->as_if<BinaryExpression>();
+            if (!binary)
+                return;
+            if (binary->op == BinaryOperator::LogicalAnd)
+            {
+                self(self, &binary->left());
+                self(self, &binary->right());
+                return;
+            }
+            if (binary->op != BinaryOperator::LessThan && binary->op != BinaryOperator::LessThanEqual)
+                return;
+            const auto* variable = strip(&binary->left())->as_if<NamedValueExpression>();
+            auto bound = constant_integer(binary->right());
+            if (!variable || &variable->symbol != loop_variable || !bound || *bound < *initial || *bound > 1000000)
+                return;
+            uint32_t count = uint32_t(*bound - *initial) + (binary->op == BinaryOperator::LessThanEqual ? 1 : 0);
+            limit = limit ? std::min(*limit, count) : count;
+        };
+        visit(visit, loop.stopExpr);
+        return limit;
+    }
+
     bool prepare_memories()
     {
         MemoryEligibility eligibility(*this);
@@ -7081,7 +7308,7 @@ struct ModuleImporter
             if (loop->loopVars.size() == 1 && loop->steps.size() == 1 && stop_binary &&
                 (stop_binary->op == BinaryOperator::LessThan || stop_binary->op == BinaryOperator::LessThanEqual) &&
                 loop->loopVars[0]->getInitializer() &&
-                constant_integer(*loop->loopVars[0]->getInitializer()) == 0)
+                constant_integer(*loop->loopVars[0]->getInitializer()).value_or(-1) >= 0)
             {
                 auto strip_conversions = [](const Expression* expression) {
                     while (const auto* conversion = expression->as_if<ConversionExpression>())
@@ -7128,6 +7355,8 @@ struct ModuleImporter
             }
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop).value_or(0);
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
                 ConstantValue stop = loop->stopExpr->eval(loop_context);
@@ -7135,6 +7364,17 @@ struct ModuleImporter
                 {
                     if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
                     {
+                        // The bound depends on procedural locals that only the lowering pass can fold; collect the
+                        // targets of one representative iteration and leave bound checking to lowering.
+                        if (!dynamic_iteration_limit && iteration == 0)
+                        {
+                            EvalContext* previous_constant_context = active_constant_context;
+                            active_constant_context = &loop_context;
+                            bool body_ok = collect_sequential_targets(loop->body, targets, selected_targets, seen,
+                                                                      selected_seen, require_nonblocking);
+                            active_constant_context = previous_constant_context;
+                            return body_ok;
+                        }
                         std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
                         return false;
                     }
@@ -9087,6 +9327,9 @@ struct ModuleImporter
         sn_obj_id_t escape = procedural_escape(environment);
         if (escape == SN_INVALID_ID)
             return lower_statement(statement, environment);
+        // Code after an escape that is always taken is unreachable and may not even be well defined.
+        if (auto taken = fold_small_constant(escape); taken && *taken)
+            return true;
         ProceduralValues branch = environment;
         branch.return_flag = SN_INVALID_ID;
         branch.break_flag = SN_INVALID_ID;
@@ -9918,14 +10161,14 @@ struct ModuleImporter
                 {
                     loop_variable = loop->loopVars[0];
                     starts_at_zero = loop_variable->getInitializer() &&
-                                     constant_integer(*loop_variable->getInitializer()) == 0;
+                                     constant_integer(*loop_variable->getInitializer()).value_or(-1) >= 0;
                 }
                 else if (loop->initializers.size() == 1)
                 {
                     const auto* initializer = loop->initializers[0]->as_if<AssignmentExpression>();
                     const auto* named = initializer ? initializer->left().as_if<NamedValueExpression>() : nullptr;
                     loop_variable = named ? &named->symbol : nullptr;
-                    starts_at_zero = initializer && constant_integer(initializer->right()) == 0;
+                    starts_at_zero = initializer && constant_integer(initializer->right()).value_or(-1) >= 0;
                 }
                 const auto* stop_variable = strip_conversions(&stop_binary->left())->as_if<NamedValueExpression>();
                 const Expression* step_expression = strip_conversions(loop->steps[0]);
@@ -9953,6 +10196,8 @@ struct ModuleImporter
             }
             if (!dynamic_iteration_limit)
                 dynamic_iteration_limit = countdown_loop_limit(*loop).value_or(0);
+            if (!dynamic_iteration_limit)
+                dynamic_iteration_limit = conjunct_loop_limit(*loop).value_or(0);
 
             for (uint32_t iteration = 0; iteration < 1000000; iteration++)
             {
@@ -9971,11 +10216,6 @@ struct ModuleImporter
                 }
                 else
                 {
-                    if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
-                    {
-                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
-                        return false;
-                    }
                     EvalContext* previous_constant_context = active_constant_context;
                     active_constant_context = &loop_context;
                     active_procedural_values = procedural_reads(environment);
@@ -9987,6 +10227,37 @@ struct ModuleImporter
                         return false;
                     }
                     condition = normalize_condition(condition);
+                    // A bound computed from procedural locals folds to a constant once their values are known.
+                    sn_obj_type_t condition_type = sn_obj_type(module, condition);
+                    if (condition_type != SN_CONST0 && condition_type != SN_CONST1)
+                        if (auto folded = fold_small_constant(condition))
+                            condition_type = *folded ? SN_CONST1 : SN_CONST0;
+                    if (condition_type == SN_CONST0)
+                    {
+                        active_constant_context = previous_constant_context;
+                        return true;
+                    }
+                    if (condition_type == SN_CONST1)
+                    {
+                        bool body_ok = lower_guarded_statement(loop->body, environment);
+                        active_constant_context = previous_constant_context;
+                        if (!body_ok)
+                            return false;
+                        flow_guard.next_iteration();
+                        for (const Expression* step : loop->steps)
+                            if (!step->eval(loop_context))
+                            {
+                                std::fprintf(stderr, "sn-slang: unsupported procedural for-loop step\n");
+                                return false;
+                            }
+                        continue;
+                    }
+                    if (!dynamic_iteration_limit || iteration >= dynamic_iteration_limit)
+                    {
+                        active_constant_context = previous_constant_context;
+                        std::fprintf(stderr, "sn-slang: procedural for-loop condition has no supported bound\n");
+                        return false;
+                    }
                     ProceduralValues branch = environment;
                     bool body_ok = lower_guarded_statement(loop->body, branch);
                     active_constant_context = previous_constant_context;
